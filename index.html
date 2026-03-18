@@ -1,0 +1,782 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Valve Sprint - Free HTML5 Game</title>
+  <meta name="description" content="Play Valve Sprint - Swipe to dodge pressure valve blasts as screen zoom syncs with escalating steam pressure bursts.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#1a0a2e">
+  <!-- Open Graph -->
+  <meta property="og:title" content="Valve Sprint - Free HTML5 Game">
+  <meta property="og:description" content="Hold the pressure. Release at the perfect moment. One tap to fire steam through the right vent. How long can you survive?">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://balinti.github.io/valve-sprint/">
+  <meta property="og:image" content="https://balinti.github.io/valve-sprint/og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Valve Sprint - Free HTML5 Game">
+  <meta name="twitter:description" content="Hold the pressure. Release at the perfect moment. One tap to fire steam through the right vent.">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #0d0820;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      font-family: 'Arial', sans-serif;
+      overflow: hidden;
+      touch-action: none;
+    }
+    #gameContainer {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      height: 100vh;
+      max-height: 750px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+<div id="gameContainer">
+  <canvas id="gameCanvas"></canvas>
+</div>
+<script>
+(function() {
+  'use strict';
+
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+  const container = document.getElementById('gameContainer');
+
+  let W, H, DPR;
+
+  function resize() {
+    DPR = window.devicePixelRatio || 1;
+    const rect = container.getBoundingClientRect();
+    W = rect.width;
+    H = rect.height;
+    canvas.width = W * DPR;
+    canvas.height = H * DPR;
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', () => { resize(); if (state !== 'playing') drawStatic(); });
+  resize();
+
+  // ── State ───────────────────────────────────────────────
+  let state = 'start';
+  let score = 0;
+  let best = parseInt(localStorage.getItem('valveSprint_best') || '0');
+  let lives = 3;
+  let pressure = 0;       // 0–100
+  let hue = 180;
+  let shakeFrames = 0;
+  let shakeAmt = 0;
+  let particles = [];
+  let steamBursts = [];
+  let beamAngle = 0;      // radians, 0 = right
+  let beamSpeed = 0.012;  // rad/frame
+  let ports = [];
+  let portCount = 6;
+  let lastTime = 0;
+  let animId;
+  let comboMult = 1;
+  let comboCount = 0;
+  let flashMsg = null;
+  let flashTimer = 0;
+  let pressureRampRate = 0.18; // % per frame
+  let diffLevel = 0;
+  let scoreRing = []; // recent score blips for ring
+
+  // ── Constants ────────────────────────────────────────────
+  const BOILER_R = 48;
+  const PORT_RING_R_RATIO = 0.36; // fraction of min(W,H)/2
+  const PORT_R = 18;
+  const BEAM_WIDTH = 6;
+  const GAUGE_R = 58;
+  const MAX_PRESSURE = 100;
+  const PRESSURE_EXPLODE = 100;
+
+  // ── Port types ───────────────────────────────────────────
+  // type: 'open'=green, 'sealed'=red, 'bonus'=gold
+  function makePorts() {
+    ports = [];
+    const n = portCount;
+    const types = shufflePorts(n);
+    for (let i = 0; i < n; i++) {
+      const angle = (i / n) * Math.PI * 2;
+      ports.push({ angle, type: types[i], glow: 0, hit: false, hitTimer: 0 });
+    }
+  }
+
+  function shufflePorts(n) {
+    // At least 2 open, 1 bonus, rest sealed
+    let arr = [];
+    let openCount = Math.max(2, Math.round(n * 0.4));
+    let bonusCount = 1;
+    let sealedCount = n - openCount - bonusCount;
+    for (let i = 0; i < openCount; i++) arr.push('open');
+    for (let i = 0; i < bonusCount; i++) arr.push('bonus');
+    for (let i = 0; i < sealedCount; i++) arr.push('sealed');
+    // Fisher-Yates shuffle
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  }
+
+  // ── Particles ─────────────────────────────────────────────
+  function spawnParticles(x, y, color, count, speedMult) {
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = (1 + Math.random() * 3) * (speedMult || 1);
+      particles.push({
+        x, y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        life: 1,
+        decay: 0.02 + Math.random() * 0.03,
+        r: 2 + Math.random() * 4,
+        color
+      });
+    }
+  }
+
+  function spawnSteamBurst(fromX, fromY, toX, toY, color) {
+    const dx = toX - fromX, dy = toY - fromY;
+    const dist = Math.hypot(dx, dy);
+    const count = Math.floor(dist / 8);
+    for (let i = 0; i < count; i++) {
+      const t = i / count;
+      particles.push({
+        x: fromX + dx * t + (Math.random() - 0.5) * 10,
+        y: fromY + dy * t + (Math.random() - 0.5) * 10,
+        vx: (Math.random() - 0.5) * 1.5,
+        vy: (Math.random() - 0.5) * 1.5,
+        life: 0.8,
+        decay: 0.03 + Math.random() * 0.04,
+        r: 3 + Math.random() * 5,
+        color
+      });
+    }
+  }
+
+  function spawnExplosion(x, y) {
+    for (let i = 0; i < 80; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 2 + Math.random() * 6;
+      particles.push({
+        x, y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        life: 1,
+        decay: 0.008 + Math.random() * 0.02,
+        r: 3 + Math.random() * 8,
+        color: `hsl(${Math.random() * 60 + 10},100%,60%)`
+      });
+    }
+  }
+
+  // ── Flash message ─────────────────────────────────────────
+  function showFlash(msg, color) {
+    flashMsg = { text: msg, color: color || '#fff' };
+    flashTimer = 60;
+  }
+
+  // ── Game init ─────────────────────────────────────────────
+  function initGame() {
+    score = 0;
+    lives = 3;
+    pressure = 0;
+    hue = 180;
+    beamAngle = 0;
+    beamSpeed = 0.012;
+    pressureRampRate = 0.18;
+    comboMult = 1;
+    comboCount = 0;
+    diffLevel = 0;
+    particles = [];
+    steamBursts = [];
+    flashMsg = null;
+    flashTimer = 0;
+    shakeFrames = 0;
+    portCount = 6;
+    makePorts();
+  }
+
+  // ── Port ring radius ──────────────────────────────────────
+  function portRingR() {
+    return Math.min(W, H) * PORT_RING_R_RATIO;
+  }
+
+  function cx() { return W / 2; }
+  function cy() { return H / 2; }
+
+  // ── Fire beam ─────────────────────────────────────────────
+  function fireBeam() {
+    if (state !== 'playing') return;
+
+    const bx = cx(), by = cy();
+    const ringR = portRingR();
+
+    // Find closest port to beam angle
+    let closest = null;
+    let closestDist = Infinity;
+    for (const p of ports) {
+      // Normalize angle difference
+      let diff = Math.abs(normalizeAngle(p.angle - beamAngle));
+      if (diff < closestDist) {
+        closestDist = diff;
+        closest = p;
+      }
+    }
+
+    if (!closest) return;
+
+    const hitThreshold = (Math.PI * 2 / portCount) * 0.42;
+    const px = bx + Math.cos(closest.angle) * ringR;
+    const py = by + Math.sin(closest.angle) * ringR;
+
+    // Draw steam burst from boiler toward port
+    const steamColor = `hsl(${hue},80%,80%)`;
+    spawnSteamBurst(bx, by, px, py, steamColor);
+
+    if (closestDist <= hitThreshold) {
+      if (closest.type === 'open') {
+        // Score = current pressure value
+        const pts = Math.max(1, Math.round(pressure)) * comboMult;
+        score += pts;
+        comboCount++;
+        comboMult = Math.min(5, 1 + Math.floor(comboCount / 3));
+        pressure = Math.max(0, pressure - 60);
+        closest.hit = true;
+        closest.hitTimer = 30;
+        spawnParticles(px, py, `hsl(120,100%,60%)`, 20, 1.5);
+        showFlash(`+${pts}${comboMult > 1 ? ' ×' + comboMult : ''}`, '#4fffb0');
+        hue = (hue + 30) % 360;
+        if (score > best) { best = score; localStorage.setItem('valveSprint_best', best); }
+      } else if (closest.type === 'bonus') {
+        // Triple score + wipe pressure
+        const pts = Math.max(1, Math.round(pressure)) * 3 * comboMult;
+        score += pts;
+        pressure = 0;
+        comboCount += 3;
+        comboMult = Math.min(5, 1 + Math.floor(comboCount / 3));
+        closest.hit = true;
+        closest.hitTimer = 45;
+        spawnParticles(px, py, `hsl(45,100%,65%)`, 40, 2);
+        showFlash(`BONUS! +${pts}`, '#ffd700');
+        hue = (hue + 60) % 360;
+        if (score > best) { best = score; localStorage.setItem('valveSprint_best', best); }
+        // Regenerate ports after bonus
+        setTimeout(() => { if (state === 'playing') makePorts(); }, 300);
+      } else if (closest.type === 'sealed') {
+        // Lose a life
+        lives--;
+        pressure = Math.max(0, pressure - 50);
+        comboMult = 1;
+        comboCount = 0;
+        shakeFrames = 25;
+        shakeAmt = 12;
+        closest.hit = true;
+        closest.hitTimer = 30;
+        spawnParticles(px, py, `hsl(0,100%,60%)`, 30, 2);
+        showFlash('SEALED!', '#ff4444');
+        if (lives <= 0) triggerGameOver();
+      }
+    } else {
+      // Missed all ports — small penalty
+      showFlash('MISS', '#aaa');
+      pressure = Math.min(MAX_PRESSURE, pressure + 10);
+      comboMult = 1;
+      comboCount = 0;
+    }
+
+    // Refresh ports layout slightly after each fire
+    if (state === 'playing') {
+      setTimeout(() => { if (state === 'playing') rotatePorts(); }, 500);
+    }
+  }
+
+  function rotatePorts() {
+    // Slightly rotate sealed/open designations (not positions)
+    const types = shufflePorts(portCount);
+    for (let i = 0; i < ports.length; i++) {
+      if (!ports[i].hit) ports[i].type = types[i];
+    }
+  }
+
+  function normalizeAngle(a) {
+    while (a > Math.PI) a -= Math.PI * 2;
+    while (a < -Math.PI) a += Math.PI * 2;
+    return a;
+  }
+
+  // ── Game over ─────────────────────────────────────────────
+  function triggerGameOver() {
+    state = 'gameover';
+    spawnExplosion(cx(), cy());
+    shakeFrames = 40;
+    shakeAmt = 18;
+    if (score > best) { best = score; localStorage.setItem('valveSprint_best', best); }
+  }
+
+  // ── Difficulty scaling ────────────────────────────────────
+  function updateDifficulty() {
+    diffLevel = Math.floor(score / 200);
+    beamSpeed = 0.012 + diffLevel * 0.002;
+    pressureRampRate = 0.18 + diffLevel * 0.015;
+    // More ports as difficulty rises (up to 8)
+    const newCount = Math.min(8, 6 + Math.floor(diffLevel / 3));
+    if (newCount !== portCount) {
+      portCount = newCount;
+      makePorts();
+    }
+  }
+
+  // ── Draw ──────────────────────────────────────────────────
+  function drawStart() {
+    ctx.clearRect(0, 0, W, H);
+    drawBg();
+    drawBoilerDecor();
+    drawPortsDecor();
+
+    // Title
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 42px Arial';
+    ctx.fillStyle = '#fff';
+    ctx.shadowColor = `hsl(${hue},100%,60%)`;
+    ctx.shadowBlur = 24;
+    ctx.fillText('VALVE SPRINT', cx(), cy() - 80);
+    ctx.shadowBlur = 0;
+
+    ctx.font = '18px Arial';
+    ctx.fillStyle = `hsl(${hue},80%,75%)`;
+    ctx.fillText('PRESSURE SNAP', cx(), cy() - 50);
+
+    ctx.font = '14px Arial';
+    ctx.fillStyle = '#aaa';
+    const lines = [
+      'Hold pressure → higher score.',
+      'Tap to fire steam at OPEN (green) vents.',
+      'Avoid SEALED (red) vents!',
+      'Hit BONUS (gold) for triple score!'
+    ];
+    lines.forEach((l, i) => ctx.fillText(l, cx(), cy() + 20 + i * 22));
+
+    // Tap prompt
+    ctx.font = 'bold 20px Arial';
+    ctx.fillStyle = '#fff';
+    ctx.globalAlpha = 0.7 + 0.3 * Math.sin(Date.now() / 400);
+    ctx.fillText('TAP TO START', cx(), cy() + 140);
+    ctx.globalAlpha = 1;
+
+    if (best > 0) {
+      ctx.font = '14px Arial';
+      ctx.fillStyle = '#ffd700';
+      ctx.fillText('Best: ' + best, cx(), cy() + 168);
+    }
+    ctx.restore();
+  }
+
+  function drawGameOver() {
+    drawBg();
+    drawParticles();
+
+    ctx.save();
+    ctx.textAlign = 'center';
+
+    ctx.font = 'bold 44px Arial';
+    ctx.fillStyle = '#ff4444';
+    ctx.shadowColor = '#ff0000';
+    ctx.shadowBlur = 30;
+    ctx.fillText('GAME OVER', cx(), cy() - 70);
+    ctx.shadowBlur = 0;
+
+    ctx.font = 'bold 28px Arial';
+    ctx.fillStyle = '#fff';
+    ctx.fillText('Score: ' + score, cx(), cy() - 20);
+
+    ctx.font = '20px Arial';
+    ctx.fillStyle = '#ffd700';
+    ctx.fillText('Best: ' + best, cx(), cy() + 18);
+
+    ctx.font = 'bold 20px Arial';
+    ctx.fillStyle = '#fff';
+    ctx.globalAlpha = 0.7 + 0.3 * Math.sin(Date.now() / 400);
+    ctx.fillText('TAP TO RETRY', cx(), cy() + 80);
+    ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+
+  function drawBg() {
+    const grad = ctx.createRadialGradient(cx(), cy(), 0, cx(), cy(), Math.max(W, H) * 0.7);
+    grad.addColorStop(0, `hsl(${hue},30%,12%)`);
+    grad.addColorStop(1, '#0d0820');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  function drawBoilerDecor() {
+    const bx = cx(), by = cy();
+    // Outer glow ring
+    const glowGrad = ctx.createRadialGradient(bx, by, BOILER_R * 0.5, bx, by, BOILER_R * 1.8);
+    glowGrad.addColorStop(0, `hsla(${hue},80%,50%,0.15)`);
+    glowGrad.addColorStop(1, 'transparent');
+    ctx.fillStyle = glowGrad;
+    ctx.beginPath();
+    ctx.arc(bx, by, BOILER_R * 1.8, 0, Math.PI * 2);
+    ctx.fill();
+    // Boiler body
+    ctx.beginPath();
+    ctx.arc(bx, by, BOILER_R, 0, Math.PI * 2);
+    const bodyGrad = ctx.createRadialGradient(bx - 10, by - 10, 4, bx, by, BOILER_R);
+    bodyGrad.addColorStop(0, `hsl(${hue},40%,30%)`);
+    bodyGrad.addColorStop(1, `hsl(${hue},20%,12%)`);
+    ctx.fillStyle = bodyGrad;
+    ctx.fill();
+    ctx.strokeStyle = `hsl(${hue},60%,40%)`;
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    // Boiler rivets
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      const rx = bx + Math.cos(a) * (BOILER_R - 8);
+      const ry = by + Math.sin(a) * (BOILER_R - 8);
+      ctx.beginPath();
+      ctx.arc(rx, ry, 3, 0, Math.PI * 2);
+      ctx.fillStyle = `hsl(${hue},50%,50%)`;
+      ctx.fill();
+    }
+    // Center emblem
+    ctx.beginPath();
+    ctx.arc(bx, by, 14, 0, Math.PI * 2);
+    ctx.fillStyle = `hsl(${hue},70%,40%)`;
+    ctx.fill();
+    ctx.font = 'bold 14px Arial';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#fff';
+    ctx.fillText('⚙', bx, by);
+    ctx.textBaseline = 'alphabetic';
+  }
+
+  function drawPortsDecor() {
+    const bx = cx(), by = cy();
+    const ringR = portRingR();
+    // Ring track
+    ctx.beginPath();
+    ctx.arc(bx, by, ringR, 0, Math.PI * 2);
+    ctx.strokeStyle = `hsla(${hue},40%,50%,0.2)`;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    for (const p of ports) {
+      const px = bx + Math.cos(p.angle) * ringR;
+      const py = by + Math.sin(p.angle) * ringR;
+      const color = p.type === 'open' ? '120,100%,55%' :
+                    p.type === 'bonus' ? '45,100%,60%' : '0,100%,55%';
+      const glow = p.hitTimer > 0 ? p.hitTimer / 30 : 0.4;
+      ctx.beginPath();
+      ctx.arc(px, py, PORT_R, 0, Math.PI * 2);
+      ctx.fillStyle = `hsla(${color},0.15)`;
+      ctx.fill();
+      ctx.strokeStyle = `hsla(${color},${glow + 0.4})`;
+      ctx.lineWidth = 3;
+      ctx.shadowColor = `hsl(${color})`;
+      ctx.shadowBlur = 10 + (p.hitTimer > 0 ? 20 : 0);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      // Icon
+      ctx.font = 'bold 13px Arial';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = p.hitTimer > 0 ? '#fff' : `hsl(${color})`;
+      const icon = p.type === 'open' ? '◉' : p.type === 'bonus' ? '★' : '✕';
+      ctx.fillText(icon, px, py);
+      ctx.textBaseline = 'alphabetic';
+    }
+  }
+
+  function drawBeam() {
+    const bx = cx(), by = cy();
+    const ringR = portRingR();
+    const endX = bx + Math.cos(beamAngle) * (ringR + PORT_R + 4);
+    const endY = by + Math.sin(beamAngle) * (ringR + PORT_R + 4);
+
+    // Beam line
+    const beamGrad = ctx.createLinearGradient(bx, by, endX, endY);
+    beamGrad.addColorStop(0, `hsla(${hue},100%,70%,0.9)`);
+    beamGrad.addColorStop(1, `hsla(${hue},100%,70%,0.1)`);
+    ctx.beginPath();
+    ctx.moveTo(bx, by);
+    ctx.lineTo(endX, endY);
+    ctx.strokeStyle = beamGrad;
+    ctx.lineWidth = BEAM_WIDTH;
+    ctx.shadowColor = `hsl(${hue},100%,70%)`;
+    ctx.shadowBlur = 16;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Beam tip arrowhead
+    const tipAngle = beamAngle;
+    const arrowSize = 10;
+    ctx.beginPath();
+    ctx.moveTo(endX, endY);
+    ctx.lineTo(
+      endX - arrowSize * Math.cos(tipAngle - 0.4),
+      endY - arrowSize * Math.sin(tipAngle - 0.4)
+    );
+    ctx.lineTo(
+      endX - arrowSize * Math.cos(tipAngle + 0.4),
+      endY - arrowSize * Math.sin(tipAngle + 0.4)
+    );
+    ctx.closePath();
+    ctx.fillStyle = `hsl(${hue},100%,80%)`;
+    ctx.fill();
+  }
+
+  function drawPressureGauge() {
+    const bx = cx(), by = cy();
+    const pct = pressure / MAX_PRESSURE;
+    const startAngle = -Math.PI / 2;
+    const endAngle = startAngle + Math.PI * 2 * pct;
+
+    // Background arc
+    ctx.beginPath();
+    ctx.arc(bx, by, GAUGE_R, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    ctx.lineWidth = 8;
+    ctx.stroke();
+
+    // Pressure arc
+    if (pct > 0) {
+      const gaugeHue = pct < 0.5 ? 120 : pct < 0.8 ? 60 : 0;
+      const gaugeGrad = ctx.createLinearGradient(bx - GAUGE_R, by, bx + GAUGE_R, by);
+      gaugeGrad.addColorStop(0, `hsl(${gaugeHue},100%,50%)`);
+      gaugeGrad.addColorStop(1, `hsl(${gaugeHue - 30},100%,60%)`);
+      ctx.beginPath();
+      ctx.arc(bx, by, GAUGE_R, startAngle, endAngle);
+      ctx.strokeStyle = gaugeGrad;
+      ctx.lineWidth = 8;
+      ctx.shadowColor = `hsl(${gaugeHue},100%,60%)`;
+      ctx.shadowBlur = pct > 0.8 ? 20 : 8;
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+    }
+
+    // Pressure text
+    ctx.font = 'bold 16px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = pressure > 80 ? '#ff4444' : '#ccc';
+    ctx.fillText(Math.round(pressure) + '%', bx, by + BOILER_R + 24);
+
+    // Pulse warning at high pressure
+    if (pressure > 80) {
+      ctx.globalAlpha = 0.3 + 0.3 * Math.sin(Date.now() / 150);
+      ctx.beginPath();
+      ctx.arc(bx, by, BOILER_R + 6 + (pressure - 80) * 0.5, 0, Math.PI * 2);
+      ctx.strokeStyle = '#ff4444';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawHUD() {
+    // Score
+    ctx.font = 'bold 28px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff';
+    ctx.shadowColor = `hsl(${hue},100%,60%)`;
+    ctx.shadowBlur = 10;
+    ctx.fillText(score, cx(), 44);
+    ctx.shadowBlur = 0;
+
+    // Best
+    ctx.font = '13px Arial';
+    ctx.fillStyle = '#ffd700';
+    ctx.fillText('Best: ' + best, cx(), 62);
+
+    // Lives
+    const heartX = 20;
+    for (let i = 0; i < 3; i++) {
+      ctx.font = '20px Arial';
+      ctx.textAlign = 'left';
+      ctx.fillStyle = i < lives ? '#ff4444' : '#333';
+      ctx.fillText('♥', heartX + i * 26, 36);
+    }
+
+    // Combo
+    if (comboMult > 1) {
+      ctx.font = 'bold 16px Arial';
+      ctx.textAlign = 'right';
+      ctx.fillStyle = `hsl(${hue},100%,70%)`;
+      ctx.shadowColor = `hsl(${hue},100%,70%)`;
+      ctx.shadowBlur = 8;
+      ctx.fillText('×' + comboMult + ' COMBO', W - 14, 36);
+      ctx.shadowBlur = 0;
+    }
+
+    // Flash message
+    if (flashMsg && flashTimer > 0) {
+      ctx.save();
+      const alpha = Math.min(1, flashTimer / 20);
+      const scale = 1 + (1 - alpha) * 0.3;
+      ctx.globalAlpha = alpha;
+      ctx.font = `bold ${Math.round(24 * scale)}px Arial`;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = flashMsg.color;
+      ctx.shadowColor = flashMsg.color;
+      ctx.shadowBlur = 15;
+      ctx.fillText(flashMsg.text, cx(), cy() - portRingR() - 20);
+      ctx.shadowBlur = 0;
+      ctx.restore();
+    }
+  }
+
+  function drawParticles() {
+    for (const p of particles) {
+      ctx.save();
+      ctx.globalAlpha = p.life;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r * p.life, 0, Math.PI * 2);
+      ctx.fillStyle = p.color;
+      ctx.shadowColor = p.color;
+      ctx.shadowBlur = 6;
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawStatic() {
+    if (state === 'start') drawStart();
+    else if (state === 'gameover') drawGameOver();
+  }
+
+  // ── Game loop ─────────────────────────────────────────────
+  function gameLoop(ts) {
+    animId = requestAnimationFrame(gameLoop);
+    const dt = Math.min(ts - lastTime, 50);
+    lastTime = ts;
+
+    // Update hue
+    hue = (hue + 0.15) % 360;
+
+    if (state === 'playing') {
+      // Update beam
+      beamAngle = (beamAngle + beamSpeed) % (Math.PI * 2);
+
+      // Update pressure
+      pressure = Math.min(MAX_PRESSURE, pressure + pressureRampRate);
+      if (pressure >= PRESSURE_EXPLODE) {
+        // Boiler explodes
+        lives--;
+        spawnExplosion(cx(), cy());
+        shakeFrames = 35;
+        shakeAmt = 16;
+        pressure = 0;
+        showFlash('BOILER BLAST!', '#ff8800');
+        makePorts();
+        if (lives <= 0) triggerGameOver();
+      }
+
+      // Update difficulty
+      updateDifficulty();
+
+      // Update particles
+      for (const p of particles) {
+        p.x += p.vx;
+        p.y += p.vy;
+        p.life -= p.decay;
+        p.r *= 0.97;
+      }
+      particles = particles.filter(p => p.life > 0);
+
+      // Update port hit timers
+      for (const p of ports) {
+        if (p.hitTimer > 0) p.hitTimer--;
+      }
+
+      // Flash timer
+      if (flashTimer > 0) flashTimer--;
+
+      // Shake
+      if (shakeFrames > 0) shakeFrames--;
+
+      // Draw
+      const sx = shakeFrames > 0 ? (Math.random() - 0.5) * shakeAmt : 0;
+      const sy = shakeFrames > 0 ? (Math.random() - 0.5) * shakeAmt : 0;
+      ctx.save();
+      ctx.translate(sx, sy);
+      drawBg();
+      drawParticles();
+      drawPortsDecor();
+      drawBeam();
+      drawPressureGauge();
+      drawBoilerDecor();
+      drawHUD();
+      ctx.restore();
+    } else if (state === 'gameover') {
+      // Update particles during gameover animation
+      for (const p of particles) {
+        p.x += p.vx;
+        p.y += p.vy;
+        p.vx *= 0.98;
+        p.vy *= 0.98;
+        p.life -= p.decay * 0.5;
+      }
+      particles = particles.filter(p => p.life > 0);
+      if (shakeFrames > 0) shakeFrames--;
+      const sx = shakeFrames > 0 ? (Math.random() - 0.5) * shakeAmt * 0.5 : 0;
+      const sy = shakeFrames > 0 ? (Math.random() - 0.5) * shakeAmt * 0.5 : 0;
+      ctx.save();
+      ctx.translate(sx, sy);
+      drawGameOver();
+      ctx.restore();
+    } else {
+      // Start screen — gentle animation
+      drawStart();
+    }
+  }
+
+  // ── Input ─────────────────────────────────────────────────
+  function onInput() {
+    if (state === 'start') {
+      state = 'playing';
+      initGame();
+      lastTime = performance.now();
+    } else if (state === 'playing') {
+      fireBeam();
+    } else if (state === 'gameover') {
+      state = 'start';
+      particles = [];
+    }
+  }
+
+  canvas.addEventListener('pointerdown', e => { e.preventDefault(); onInput(); });
+  document.addEventListener('keydown', e => {
+    if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); onInput(); }
+  });
+
+  // ── Start ─────────────────────────────────────────────────
+  lastTime = performance.now();
+  animId = requestAnimationFrame(gameLoop);
+})();
+</script>
+</body>
+</html>
